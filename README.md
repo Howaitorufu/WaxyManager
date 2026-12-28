@@ -1,10 +1,14 @@
-# Waxy Manager — 0.1.1-alpha
+# Waxy Manager — Android & Windows
 
 Gestionnaire Android indépendant pour les applications de Waxy. Interface native originale, sans publicité, compte obligatoire, root, Shizuku, ni dépendance tierce embarquée. Package `com.waxy.manager`, Android 8 (API 26) minimum, cible API 35. 
 
 ## Téléchargement
 
-- [Waxy Manager v0.1.0 Alpha — APK signé](https://github.com/Howaitorufu/WaxyManager/releases/tag/v0.1.1-alpha)
+- [Waxy Manager Windows v0.1.0 Alpha — EXE x64 portable](https://github.com/Howaitorufu/WaxyManager/releases/tag/windows-v0.1.0-alpha)
+- [Documentation et code source Windows](windows/README.md)
+- Les Releases Windows utilisent le préfixe `windows-` et distribuent des EXE ; les Releases Android restent des APK.
+
+- [Waxy Manager Android v0.1.1 Alpha — APK signé](https://github.com/Howaitorufu/WaxyManager/releases/tag/v0.1.1-alpha)
 - SHA-256 de l’APK : `26b55a210126c1a0c57e42737599ab2cbe66f0b2398fcbdd6169d47c180787fc`
 
 **Préversion expérimentale** : compilation et tests locaux réussis ; validation sur appareil à effectuer.
