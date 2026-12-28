@@ -19,23 +19,52 @@ final class Github {
         }
         return valid;
     }
+    // Keep distinct APK variants, but collapse identical aliases such as WaxyTV-latest.apk.
+    static List<Entry.Asset> distinctAssets(JSONArray raw){
+        ArrayList<Entry.Asset> all=new ArrayList<>();
+        HashSet<String> seen=new HashSet<>();
+        ArrayList<Entry.Asset> parsed=new ArrayList<>();
+        for(int i=0;i<raw.length();i++){JSONObject j=raw.optJSONObject(i);if(j!=null)parsed.add(Entry.Asset.from(j));}
+        parsed.sort((x,y)->Boolean.compare(x.name.toLowerCase(Locale.ROOT).contains("latest"),y.name.toLowerCase(Locale.ROOT).contains("latest")));
+        for(Entry.Asset a:parsed){String h=a.hash;
+            String key=h!=null&&h.matches("(?i)sha256:[a-f0-9]{64}")?h.toLowerCase(Locale.ROOT):a.url;
+            if(seen.add(key))all.add(a);
+        }
+        return all;
+    }
+    static JSONArray parseHistory(JSONArray rs){
+        ArrayList<JSONObject> good=new ArrayList<>();
+        for(int i=0;i<rs.length();i++){
+            JSONObject r=rs.optJSONObject(i);if(r==null||r.optBoolean("draft"))continue;
+            String date=r.optString("published_at");if(date.isEmpty()||date.equals("null"))continue;
+            JSONArray files=apkAssets(r);if(files.length()==0)continue;
+            try{JSONObject clean=new JSONObject();clean.put("tag_name",r.optString("tag_name")).put("body",r.optString("body")).put("published_at",date).put("prerelease",r.optBoolean("prerelease")).put("assets",files);good.add(clean);}catch(JSONException ignored){}
+        }
+        good.sort((x,y)->y.optString("published_at").compareTo(x.optString("published_at")));
+        JSONArray a=new JSONArray();for(JSONObject item:good)a.put(item);return a;
+    }
+    static void applyLatest(Entry e,boolean includePre){
+        JSONObject best=null;for(int i=0;i<e.history.length();i++){JSONObject r=e.history.optJSONObject(i);if(r!=null&&(includePre||!r.optBoolean("prerelease"))){best=r;break;}}
+        if(best==null){clearRelease(e,includePre?"Aucune Release publique avec APK":"Aucune Release stable avec APK");return;}
+        e.tag=best.optString("tag_name");e.notes=best.optString("body");e.published=best.optString("published_at");e.assets=best.optJSONArray("assets");
+        e.checked=System.currentTimeMillis();e.status=best.optBoolean("prerelease")?"Préversion publiée":"Release stable";
+    }
     static boolean release(Entry e,boolean includePre,AtomicBoolean cancel)throws Exception{
         JSONArray rs;
-        try{rs=new JSONArray(Net.json("https://api.github.com/repos/"+repo(e.repo)+"/releases?per_page=30",cancel));}
-        catch(Net.HttpError f){if(f.code==404){clearRelease(e,"Dépôt public introuvable ou inaccessible");return false;}throw f;}
-        JSONObject best=null;JSONArray selected=null;
-        for(int i=0;i<rs.length();i++){
-            JSONObject r=rs.optJSONObject(i);
-            if(r==null||r.optBoolean("draft")||(!includePre&&r.optBoolean("prerelease")))continue;
-            String published=r.optString("published_at");
-            if(published.isEmpty()||published.equals("null"))continue;
-            JSONArray files=apkAssets(r);if(files.length()==0)continue;
-            if(best==null||published.compareTo(best.optString("published_at"))>0){best=r;selected=files;}
+        try{rs=new JSONArray(Net.json("https://api.github.com/repos/"+repo(e.repo)+"/releases?per_page=30&page=1",cancel));}
+        catch(Net.HttpError f){if(f.code==404){clearRelease(e,"Dépôt public introuvable ou inaccessible");e.history=new JSONArray();return false;}throw f;}
+        e.history=parseHistory(rs);applyLatest(e,includePre);
+        return e.assets.length()>0;
+    }
+    // Query the full available version history on demand (up to 300 published releases).
+    static JSONArray fullHistory(Entry e,AtomicBoolean cancel)throws Exception{
+        JSONArray raw=new JSONArray();HashSet<String> tags=new HashSet<>();
+        for(int page=1;page<=10;page++){
+            JSONArray one=new JSONArray(Net.json("https://api.github.com/repos/"+repo(e.repo)+"/releases?per_page=30&page="+page,cancel));
+            for(int i=0;i<one.length();i++){JSONObject r=one.optJSONObject(i);if(r!=null&&tags.add(r.optString("tag_name")))raw.put(r);}
+            if(one.length()<30)break;
         }
-        if(best==null){clearRelease(e,includePre?"Aucune Release publique avec APK":"Aucune Release stable avec APK");return false;}
-        e.tag=best.optString("tag_name");e.notes=best.optString("body");e.published=best.optString("published_at");e.assets=selected;
-        e.checked=System.currentTimeMillis();e.status=best.optBoolean("prerelease")?"Préversion publiée":"Release stable";
-        return true;
+        return parseHistory(raw);
     }
     private static void clearRelease(Entry e,String status){e.status=status;e.tag="";e.assets=new JSONArray();e.notes="";e.published="";e.checked=System.currentTimeMillis();}
     static List<String> discover(String name,AtomicBoolean cancel)throws Exception{

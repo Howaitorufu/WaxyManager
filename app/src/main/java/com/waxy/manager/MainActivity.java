@@ -22,25 +22,27 @@ import org.json.*;
 public class MainActivity extends Activity {
     private static final int BG=0xff0B1018, SURFACE=0xff151F2B, PANEL=0xff202E3C, TXT=0xffF0F6FA, MUTED=0xffA0B1BE, MINT=0xff73E8C4, GOLD=0xffFFC682, RED=0xffFF9699;
     private static final String BUNDLE_SHA="231d642d256194acc390fa10fc140b9c1b35d6bd757ceaa8d1f9961855df13ba";
-    private static final int PICK_APK=410;
+    private static final int PICK_APK=410, EXPORT_MANAGER=411;
+    private static final int INSTALL=0, UPDATE=1, DOWNGRADE=-1;
     private final ExecutorService worker=Executors.newSingleThreadExecutor();
     private final AtomicBoolean cancel=new AtomicBoolean();
     private List<Entry> entries;
     private LinearLayout root,body;private TextView taskText;private ProgressBar progress;
     private String tab="catalogue",job="",pendingInstall="";
     private boolean busy=false,ready=false;
+    private String promptedManagerTag="";
     private long jobDone=0,jobTotal=-1;
     private int dp(float n){return Math.round(n*getResources().getDisplayMetrics().density);}
     @Override public void onCreate(Bundle b){
         super.onCreate(b);getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);
-        entries=Store.load(this);if(b!=null){tab=b.getString("tab","catalogue");pendingInstall=b.getString("pending","");}
+        entries=Store.load(this);InstalledApps.scan(this,entries);Store.save(this,entries);if(b!=null){tab=b.getString("tab","catalogue");pendingInstall=b.getString("pending","");}
         File[] orphan=Store.dir(this).listFiles((dir,name)->name.endsWith(".part.apk"));if(orphan!=null)for(File f:orphan)f.delete();
         ready=true;render();
-        if(Store.prefs(this).getBoolean("auto",true)&&System.currentTimeMillis()-Store.prefs(this).getLong("lastAttempt",0)>10*60000L)refresh();
+        if(Store.prefs(this).getBoolean("auto",true)&&System.currentTimeMillis()-Store.prefs(this).getLong("lastAttempt",0)>10*60000L)refresh();else maybePromptManager(false);
     }
     @Override protected void onSaveInstanceState(Bundle out){super.onSaveInstanceState(out);out.putString("tab",tab);out.putString("pending",pendingInstall);}
     @Override protected void onResume(){
-        super.onResume();if(!ready)return;render();
+        super.onResume();if(!ready)return;if(!busy&&InstalledApps.scan(this,entries))Store.save(this,entries);render();
         if(!pendingInstall.isEmpty()){
             String id=pendingInstall;pendingInstall="";
             if(getPackageManager().canRequestPackageInstalls()){Entry e=Store.find(entries,id);if(e!=null)confirmInstall(e);}
@@ -88,57 +90,83 @@ public class MainActivity extends Activity {
     private boolean local(Entry e){return Store.apk(this,e).isFile();}
     private String latest(Entry e){if(!e.tag.isEmpty())return e.tag;if(e.bundled)return "0.1.4-alpha (intégré)";if(!e.direct.isEmpty())return "Lien direct";return "—";}
     private boolean available(Entry e){return e.assets.length()>0||!e.direct.isEmpty()||e.bundled;}
+    private Integer compareRemote(Entry e,PackageInfo p){return p==null||e.tag.isEmpty()?null:ReleaseVersion.compare(e.tag,version(p));}
+    private boolean newer(Entry e,PackageInfo p){Integer v=compareRemote(e,p);if(v!=null&&v>0)return true;return p!=null&&local(e)&&e.localCode>Apks.code(p)&&!e.localDowngrade;}
+    private boolean lowerReady(Entry e,PackageInfo p){return e.localDowngrade&&local(e)&&(p==null||e.localCode<Apks.code(p));}
     private String updateState(Entry e,PackageInfo p){
-        if(p==null)return e.pkg.isEmpty()?"Package à identifier":"Non installée / non visible";
-        if(!e.tag.isEmpty()){
-            Integer cmp=ReleaseVersion.compare(e.tag,version(p));
-            if(cmp==null)return "Version GitHub à comparer";if(cmp>0)return "Mise à jour disponible";if(cmp<0)return "Version installée plus récente";return "À jour";
-        }
-        if(local(e)&&e.localCode>Apks.code(p))return "Mise à jour locale";
-        if(e.bundled&&"com.waxy.automation".equals(e.pkg)){Integer cmp=ReleaseVersion.compare("0.1.4-alpha",version(p));if(cmp!=null)return cmp>0?"Mise à jour intégrée":cmp<0?"Version installée plus récente":"À jour";}
-        return "Installée";
+        if(p==null)return e.pkg.isEmpty()?"Package à identifier":"Non installée";
+        Integer cmp=compareRemote(e,p);
+        if(cmp!=null){if(cmp>0)return "Mise à jour disponible";if(cmp<0)return "Version installée plus récente";return "À jour";}
+        if(newer(e,p))return "Mise à jour locale";
+        if(e.bundled&&"com.waxy.automation".equals(e.pkg)){Integer q=ReleaseVersion.compare("0.1.4-alpha",version(p));if(q!=null)return q>0?"Mise à jour intégrée":q<0?"Version installée plus récente":"À jour";}
+        return !e.tag.isEmpty()?"Version GitHub à comparer":"Installée";
+    }
+    private void managerPanel(LinearLayout parent){
+        Entry e=Store.manager(entries);if(e==null)return;
+        PackageInfo installed=installed(e);boolean update=newer(e,installed);
+        LinearLayout c=card(parent);add(c,text("Mises à jour de Waxy Manager",17,TXT,true));
+        gap(c,5);paragraph(c,"Installée : "+version(installed)+(e.tag.isEmpty()?"":"  ·  GitHub : "+e.tag),MUTED);
+        if(update)paragraph(c,"Une mise à jour est disponible !",GOLD);
+        else if(!e.status.isEmpty())paragraph(c,e.status+(compareRemote(e,installed)!=null&&compareRemote(e,installed)==0?" · À jour":""),MUTED);
+        pair(c,update?"Mettre à jour":"Vérifier les mises à jour",()->{if(update)chooseVersions(e,UPDATE);else checkManager();},"Versions / downgrade",()->chooseVersions(e,DOWNGRADE));
+        if(local(e)&&installed!=null&&e.localCode>Apks.code(installed)){gap(c,7);add(c,btn("Installer la mise à jour téléchargée",true,()->install(e),true));}
+        if(lowerReady(e,installed)){gap(c,7);add(c,btn("Exporter l'ancienne version",false,()->exportManager(e),true));}
     }
     private void catalogue(){
         title(body,"Mes applications");
-        int count=0,updates=0;for(Entry e:entries)if(!e.hidden){count++;if(updateState(e,installed(e)).startsWith("Mise à jour"))updates++;}
-        LinearLayout summary=card(body);LinearLayout stats=horizontal();LinearLayout colA=vertical(),colB=vertical();add(colA,text(String.valueOf(count),29,MINT,true));add(colA,text("Applications",12,MUTED,false));add(colB,text(String.valueOf(updates),29,updates>0?GOLD:TXT,true));add(colB,text("Mises à jour",12,MUTED,false));flex(stats,colA);flex(stats,colB);add(summary,stats);gap(summary,11);
+        int count=0,updates=0,installedCount=0;for(Entry e:entries)if(!e.hidden&&!e.isManager()){count++;PackageInfo p=installed(e);if(p!=null)installedCount++;if(newer(e,p))updates++;}
+        LinearLayout summary=card(body);LinearLayout stats=horizontal();LinearLayout colA=vertical(),colB=vertical();add(colA,text(String.valueOf(installedCount)+" / "+count,29,MINT,true));add(colA,text("Applications installées",12,MUTED,false));add(colB,text(String.valueOf(updates),29,updates>0?GOLD:TXT,true));add(colB,text("Mises à jour",12,MUTED,false));flex(stats,colA);flex(stats,colB);add(summary,stats);gap(summary,11);
         paragraph(summary,"Dernière synchronisation : "+age(Store.prefs(this).getLong("lastRefresh",0)),MUTED);
         pair(summary,"Actualiser GitHub",()->refresh(),"+ Ajouter",()->addMenu());
-        for(Entry e:entries)if(!e.hidden)appCard(e,false);
+        Entry manager=Store.manager(entries);gap(summary,7);
+        add(summary,btn(manager!=null&&newer(manager,installed(manager))?"Waxy Manager · mise à jour disponible":"Mise à jour de Waxy Manager",false,()->{tab="settings";render();},false));
+        List<Entry> sorted=new ArrayList<>(entries);
+        sorted.sort((a,b)->Boolean.compare(installed(b)!=null,installed(a)!=null));
+        for(Entry e:sorted)if(!e.hidden&&!e.isManager())appCard(e,false);
         if(count==0)paragraph(body,"Ajoute un dépôt GitHub public ou importe un fichier APK.",MUTED);
     }
     private void appCard(Entry e,boolean downloadTab){
         PackageInfo installed=installed(e);boolean has=local(e);LinearLayout c=card(body);LinearLayout row=horizontal();
-        TextView glyph=text(e.name.isEmpty()?"W":e.name.substring(0,1).toUpperCase(Locale.ROOT),23,MINT,true);glyph.setGravity(Gravity.CENTER);glyph.setBackground(shape(PANEL,15));row.addView(glyph,new LinearLayout.LayoutParams(dp(48),dp(48)));
+        android.graphics.drawable.Drawable icon=null;
+        if(installed!=null)try{icon=getPackageManager().getApplicationIcon(installed.packageName);}catch(Exception ignored){}
+        if(icon!=null){ImageView image=new ImageView(this);image.setImageDrawable(icon);image.setBackground(shape(PANEL,15));image.setPadding(dp(5),dp(5),dp(5),dp(5));row.addView(image,new LinearLayout.LayoutParams(dp(48),dp(48)));}
+        else{TextView glyph=text(e.name.isEmpty()?"W":e.name.substring(0,1).toUpperCase(Locale.ROOT),23,MINT,true);glyph.setGravity(Gravity.CENTER);glyph.setBackground(shape(PANEL,15));row.addView(glyph,new LinearLayout.LayoutParams(dp(48),dp(48)));}
         LinearLayout label=vertical();label.setPadding(dp(12),0,0,0);add(label,text(e.name,19,TXT,true));add(label,text(e.source(),11,MUTED,false));flex(row,label);add(c,row);gap(c,12);
-        String state=updateState(e,installed);add(c,text(state,13,state.startsWith("Mise à jour")?GOLD:state.equals("À jour")?MINT:MUTED,true));gap(c,8);
+        String state=updateState(e,installed);add(c,text(state,13,newer(e,installed)?GOLD:installed!=null?MINT:MUTED,true));gap(c,8);
         if(!downloadTab){
-            add(c,text("Dernière version APK  ·  "+latest(e),15,TXT,true));add(c,text("Installée  ·  "+version(installed),13,MUTED,false));
+            add(c,text("Installée  ·  "+version(installed),15,TXT,true));add(c,text("Dernière version APK  ·  "+latest(e),13,MUTED,false));
             if(!e.repo.isEmpty()){gap(c,6);paragraph(c,e.status.isEmpty()?"Vérification GitHub en attente":e.status+(e.checked>0?" · "+age(e.checked):""),e.status.startsWith("Erreur")?GOLD:MUTED);}
         }
-        if(has){gap(c,4);paragraph(c,"APK local  "+e.localVersion+"  ·  "+bytes(Store.apk(this,e).length()),MINT);}
-        boolean cachedLatest=false;
-        for(Entry.Asset a:e.choices())if(a.url.equals(e.localOrigin))cachedLatest=true;
-        if(e.bundled&&e.localOrigin.equals("bundled")&&e.assets.length()==0)cachedLatest=true;
-        boolean needFetch=available(e)&&(!has||!cachedLatest||!e.direct.isEmpty());
+        if(has&&(downloadTab||lowerReady(e,installed)||(installed!=null&&e.localCode>Apks.code(installed))||installed==null)){gap(c,4);paragraph(c,(lowerReady(e,installed)?"Downgrade préparé  ":"APK local  ")+e.localVersion+"  ·  "+bytes(Store.apk(this,e).length()),MINT);}
         if(downloadTab){
-            if(has)pair(c,"Installer APK",()->install(e),"Partager APK",()->share(e));gap(c,7);add(c,btn("Supprimer le fichier local",false,()->deleteLocal(e),true));
-        }else if(needFetch){
-            if(has)pair(c,e.bundled&&e.assets.length()==0&&e.direct.isEmpty()?"Préparer APK":"Télécharger",()->chooseDownload(e),"Installer local",()->install(e));
-            else add(c,btn(e.bundled&&e.assets.length()==0&&e.direct.isEmpty()?"Préparer APK intégré":"Télécharger",true,()->chooseDownload(e),true));
+            if(has)pair(c,lowerReady(e,installed)?"Continuer downgrade":"Installer APK",()->install(e),"Partager APK",()->share(e));gap(c,7);add(c,btn("Supprimer le fichier local",false,()->deleteLocal(e),true));
+        }else if(installed!=null){
+            // Installed is authoritative, regardless of whether an APK is cached locally.
+            add(c,btn("Ouvrir",true,()->openApp(e),true));
+            if(lowerReady(e,installed)){gap(c,7);add(c,btn("Continuer le downgrade "+e.localVersion,false,()->install(e),true));}
+            else if(has&&e.localCode>Apks.code(installed)){gap(c,7);add(c,btn("Installer la mise à jour "+e.localVersion,true,()->install(e),true));}
+            if(!e.repo.isEmpty()){
+                gap(c,7);
+                if(newer(e,installed))pair(c,"Mettre à jour",()->chooseVersions(e,UPDATE),"Downgrade",()->chooseVersions(e,DOWNGRADE));
+                else pair(c,"Vérifier update",()->chooseVersions(e,UPDATE),"Downgrade",()->chooseVersions(e,DOWNGRADE));
+            }else if(e.bundled&&ReleaseVersion.compare("0.1.4-alpha",version(installed))!=null&&ReleaseVersion.compare("0.1.4-alpha",version(installed))>0){gap(c,7);add(c,btn("Mettre à jour (APK intégré)",true,()->download(e,null,true,UPDATE),true));}else if(e.repo.isEmpty()){gap(c,7);paragraph(c,"Historique de versions : relie le dépôt GitHub de cette application.",MUTED);}
         }else if(has){
-            if(installed!=null&&getPackageManager().getLaunchIntentForPackage(e.pkg)!=null&&Apks.code(installed)==e.localCode)pair(c,"Ouvrir",()->openApp(e),"Réinstaller APK",()->install(e));else add(c,btn("Installer APK",true,()->install(e),true));
+            add(c,btn("Installer "+e.localVersion,true,()->install(e),true));
+            if(!e.repo.isEmpty()){gap(c,7);add(c,btn("Choisir une autre version",false,()->chooseVersions(e,INSTALL),true));}
+        }else if(available(e)){
+            add(c,btn(e.bundled&&e.assets.length()==0&&e.direct.isEmpty()?"Installer APK intégré":"Télécharger",true,()->chooseDownload(e),true));
+            if(!e.repo.isEmpty()){gap(c,7);add(c,btn("Choisir la version",false,()->chooseVersions(e,INSTALL),true));}
         }else if(!e.repo.isEmpty())add(c,btn("Voir le dépôt GitHub",false,()->browser("https://github.com/"+e.repo),true));
         gap(c,7);
         if(!downloadTab){LinearLayout actions=horizontal();flex(actions,btn("Détails",false,()->details(e),false));View g=new View(this);actions.addView(g,new LinearLayout.LayoutParams(dp(8),1));flex(actions,btn("Source",false,()->edit(e),true));add(c,actions);}
     }
     private void downloads(){
         title(body,"APK locaux");add(body,btn("Importer un APK",true,()->pick(),true));gap(body,12);int n=0;
-        for(Entry e:entries)if(local(e)){n++;appCard(e,true);}
+        for(Entry e:entries)if(!e.isManager()&&local(e)){n++;appCard(e,true);}
         if(n==0){LinearLayout c=card(body);paragraph(c,"Aucun fichier téléchargé. Les APK récupérés dans le catalogue et les imports apparaîtront ici.",MUTED);}
     }
     private void settings(){
-        title(body,"Réglages");LinearLayout c=card(body);add(c,text("Compte GitHub public",17,TXT,true));paragraph(c,owner(),MUTED);add(c,btn("Changer de compte",false,()->changeOwner(),true));gap(c,12);
+        title(body,"Réglages");managerPanel(body);LinearLayout c=card(body);add(c,text("Compte GitHub public",17,TXT,true));paragraph(c,owner(),MUTED);add(c,btn("Changer de compte",false,()->changeOwner(),true));gap(c,12);
         Switch auto=new Switch(this);auto.setText("Vérifier au lancement");auto.setTextColor(TXT);auto.setChecked(Store.prefs(this).getBoolean("auto",true));auto.setEnabled(!busy);auto.setOnCheckedChangeListener((v,on)->Store.prefs(this).edit().putBoolean("auto",on).apply());add(c,auto);
         paragraph(c,"Au lancement, vérification si la dernière synchronisation date de plus de 10 minutes.",MUTED);
         Switch scan=new Switch(this);scan.setText("Découvrir automatiquement les dépôts Waxy");scan.setTextColor(TXT);scan.setChecked(Store.prefs(this).getBoolean("discover",true));scan.setEnabled(!busy);scan.setOnCheckedChangeListener((v,on)->Store.prefs(this).edit().putBoolean("discover",on).apply());add(c,scan);
@@ -146,7 +174,7 @@ public class MainActivity extends Activity {
         Switch pre=new Switch(this);pre.setText("Inclure les versions alpha et bêta");pre.setTextColor(TXT);pre.setChecked(Store.prefs(this).getBoolean("pre",true));pre.setEnabled(!busy);pre.setOnCheckedChangeListener((v,on)->{Store.prefs(this).edit().putBoolean("pre",on).putLong("lastAttempt",0).commit();toast("Actualise GitHub pour appliquer ce choix");});add(c,pre);
         paragraph(c,"Dernière publication contenant un APK parmi les 30 Releases récentes. Désactive pour limiter aux versions stables.",MUTED);
         LinearLayout perms=card(body);add(perms,text("Installation Android",17,TXT,true));paragraph(perms,getPackageManager().canRequestPackageInstalls()?"Installation depuis Waxy Manager autorisée.":"Autorise cette source pour installer les APK téléchargés.",MUTED);add(perms,btn("Autorisations d'installation",true,()->installSettings(),true));
-        LinearLayout info=card(body);add(info,text("Waxy Manager 0.1.0-alpha",17,TXT,true));paragraph(info,"Aucun compte requis · aucun suivi · pas de root. GitHub public et fichiers APK locaux. Android demande confirmation avant chaque installation. Les APK restent dans l'espace privé de Waxy Manager.",MUTED);
+        LinearLayout info=card(body);add(info,text("Waxy Manager 0.1.1-alpha",17,TXT,true));paragraph(info,"Aucun compte requis · aucun suivi · pas de root. GitHub public et fichiers APK locaux. Android demande confirmation avant chaque installation. Les APK restent dans l'espace privé de Waxy Manager.",MUTED);
         paragraph(info,"Les fichiers GitHub privés et les bundles fractionnés (APKS/XAPK) ne sont pas pris en charge.",MUTED);
         add(info,btn("Afficher les applications masquées",false,()->showHidden(),true));
     }
@@ -169,15 +197,16 @@ public class MainActivity extends Activity {
             try{
                 Entry e=current==null?new Entry():current;String raw=source.getText().toString();String src=github?Github.repo(raw):Net.https(raw);
                 String pName=pkg.getText().toString().trim();if(!pName.isEmpty()&&!pName.matches("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+"))throw new IllegalArgumentException("Package Android invalide");
+                if((github&&src.equalsIgnoreCase("Howaitorufu/WaxyManager"))||pName.equals("com.waxy.manager"))throw new IllegalArgumentException("Le manager se met à jour depuis sa section dédiée.");
                 if(github)for(Entry other:entries)if(other!=e&&other.repo.equalsIgnoreCase(src))throw new IllegalArgumentException("Ce dépôt est déjà présent");
                 e.name=name.getText().toString().trim();if(e.name.isEmpty())e.name=github?src.substring(src.indexOf('/')+1):"Mon application";
-                e.repo=github?src:"";e.direct=github?"":src;e.pkg=pName;e.tag="";e.assets=new JSONArray();e.notes="";e.published="";e.status="";e.checked=0;e.hidden=false;
+                e.repo=github?src:"";e.direct=github?"":src;e.pkg=pName;e.tag="";e.assets=new JSONArray();e.history=new JSONArray();e.notes="";e.published="";e.status="";e.checked=0;e.hidden=false;
                 if(current==null)entries.add(e);Store.save(this,entries);d.dismiss();tab="catalogue";render();if(github)refresh();
             }catch(Exception ex){source.setError(ex.getMessage());}
         }));d.show();
     }
     private void showHidden(){
-        List<Entry> list=new ArrayList<>();for(Entry e:entries)if(e.hidden)list.add(e);if(list.isEmpty()){toast("Aucune application masquée");return;}
+        List<Entry> list=new ArrayList<>();for(Entry e:entries)if(e.hidden&&!e.isManager())list.add(e);if(list.isEmpty()){toast("Aucune application masquée");return;}
         String[] names=new String[list.size()];for(int i=0;i<list.size();i++)names[i]=list.get(i).name;
         new AlertDialog.Builder(this).setTitle("Réafficher une application").setItems(names,(d,w)->{list.get(w).hidden=false;Store.save(this,entries);render();}).show();
     }
@@ -190,14 +219,14 @@ public class MainActivity extends Activity {
     private void report(long n,long total){runOnUiThread(()->{jobDone=n;jobTotal=total;updateProgress();});}
     private void updateProgress(){if(progress==null||taskText==null)return;progress.setIndeterminate(jobTotal<=0);if(jobTotal>0)progress.setProgress((int)Math.min(1000,jobDone*1000/jobTotal));taskText.setText(job+(jobDone>0?"\n"+bytes(jobDone)+(jobTotal>0?" / "+bytes(jobTotal):""):""));}
     private void refresh(){
-        if(busy)return;List<Entry> work=snapshot();String account=owner();boolean detect=Store.prefs(this).getBoolean("discover",true),includePre=Store.prefs(this).getBoolean("pre",true);
+        if(busy)return;InstalledApps.scan(this,entries);Store.save(this,entries);List<Entry> work=snapshot();String account=owner();boolean detect=Store.prefs(this).getBoolean("discover",true),includePre=Store.prefs(this).getBoolean("pre",true);
         Store.prefs(this).edit().putLong("lastAttempt",System.currentTimeMillis()).commit();
         begin("Synchronisation GitHub…");
         worker.execute(()->{
             int errors=0,newCount=0;String lastError="";
             for(Entry e:work){
                 if(cancel.get())break;if(e.repo.isEmpty()||e.hidden)continue;jobLabel("Vérification de "+e.name+"…");
-                try{Github.release(e,includePre,cancel);}catch(Exception ex){if(cancel.get())break;e.status="Erreur : "+message(ex);errors++;lastError=message(ex);}
+                try{Github.release(e,e.isManager()||includePre,cancel);}catch(Exception ex){if(cancel.get())break;e.status="Erreur : "+message(ex);errors++;lastError=message(ex);}
             }
             if(detect&&!cancel.get()){
                 try{
@@ -208,7 +237,7 @@ public class MainActivity extends Activity {
                         String name=repo.substring(repo.indexOf('/')+1);Entry previous=null;
                         for(Entry x:work)if(x.repo.isEmpty()&&Store.normalize(x.name).equals(Store.normalize(name))){previous=x;break;}
                         Entry candidate=previous==null?new Entry():Entry.from(previous.json());candidate.name=previous==null?name:previous.name;candidate.repo=repo;candidate.direct="";
-                        if(Store.normalize(name).equals("waxymanager"))candidate.pkg="com.waxy.manager";
+                        if(Store.normalize(name).equals("waxymanager"))continue;
                         if(Store.normalize(name).equals("waxyautomation"))candidate.pkg="com.waxy.automation";
                         jobLabel("Recherche d'APK · "+name);
                         try{if(Github.release(candidate,includePre,cancel)){if(previous!=null)work.set(work.indexOf(previous),candidate);else work.add(candidate);newCount++;}}catch(Exception ex){if(cancel.get())break;errors++;lastError=message(ex);if(ex instanceof Net.HttpError&&(((Net.HttpError)ex).code==403||((Net.HttpError)ex).code==429))break;}
@@ -218,7 +247,7 @@ public class MainActivity extends Activity {
             Store.save(this,work);
             if(!cancel.get()&&errors==0)Store.prefs(this).edit().putLong("lastRefresh",System.currentTimeMillis()).commit();
             String summary=cancel.get()?"Synchronisation annulée":errors==0?"Catalogue actualisé · "+newCount+" nouveau(x)":("Synchronisation partielle · "+lastError);
-            finish(work,summary);
+            finish(work,summary);if(!cancel.get())runOnUiThread(()->maybePromptManager(false));
         });
     }
     private String message(Throwable t){String s=t.getMessage();return s==null||s.trim().isEmpty()?t.getClass().getSimpleName():s;}
@@ -233,15 +262,83 @@ public class MainActivity extends Activity {
     }
     private void browser(String url){try{startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(url)));}catch(Exception e){toast("Aucun navigateur disponible");}}
     private void openApp(Entry e){try{Intent i=getPackageManager().getLaunchIntentForPackage(e.pkg);if(i==null)throw new IOException();startActivity(i);}catch(Exception ex){toast("Application non accessible");}}
-    private void chooseDownload(Entry e){
-        if(busy)return;List<Entry.Asset> a=e.choices();if(a.size()>1){
-            String[] labels=new String[a.size()];for(int i=0;i<a.size();i++)labels[i]=a.get(i).name+" · "+bytes(a.get(i).size);
-            new AlertDialog.Builder(this).setTitle("Choisir un fichier APK").setItems(labels,(d,w)->download(e,a.get(w),false)).setNegativeButton("Annuler",null).show();
-        }else if(a.size()==1)download(e,a.get(0),false);
-        else if(!e.direct.isEmpty())download(e,new Entry.Asset(e.name+".apk",e.direct,"",-1),false);
-        else if(e.bundled)download(e,null,true);else toast("Aucun APK disponible. Publie une Release GitHub avec un fichier APK.");
+    private void checkManager(){
+        if(busy)return;List<Entry> work=snapshot();Entry e=Store.manager(work);if(e==null)return;
+        begin("Vérification de Waxy Manager…");worker.execute(()->{
+            String msg="Waxy Manager · vérification terminée";
+            try{Github.release(e,true,cancel);Store.save(this,work);}catch(Exception ex){if(!cancel.get())e.status="Erreur : "+message(ex);msg=message(ex);}
+            finish(work,msg);if(!cancel.get())runOnUiThread(()->maybePromptManager(true));
+        });
     }
-    private void download(Entry entry,Entry.Asset asset,boolean bundled){
+    private void maybePromptManager(boolean manual){
+        if(busy||isFinishing()||isDestroyed()||!pendingInstall.isEmpty())return;Entry e=Store.manager(entries);if(e==null)return;
+        PackageInfo p=installed(e);if(!newer(e,p)){if(manual)toast("Aucune version plus récente confirmée");return;}
+        if(!manual&&(e.tag.equals(promptedManagerTag)||e.tag.equals(Store.prefs(this).getString("ignoredManagerTag",""))))return;
+        promptedManagerTag=e.tag;
+        new AlertDialog.Builder(this).setTitle("Mise à jour de Waxy Manager")
+          .setMessage("Version "+latest(e)+" disponible (installée : "+version(p)+").\nTu veux la télécharger et l'installer ?")
+          .setPositiveButton("Mettre à jour",(d,w)->chooseVersions(e,UPDATE))
+          .setNegativeButton("Plus tard",null)
+          .setNeutralButton("Ignorer cette version",(d,w)->Store.prefs(this).edit().putString("ignoredManagerTag",e.tag).apply()).show();
+    }
+    private void chooseVersions(Entry entry,int direction){
+        if(busy)return;if(entry.repo.isEmpty()){toast("Relie d'abord cette application à un dépôt GitHub.");return;}
+        List<Entry> work=snapshot();Entry e=Store.find(work,entry.id);
+        begin("Récupération des versions · "+e.name);worker.execute(()->{
+            String msg="";try{e.history=Github.fullHistory(e,cancel);Github.applyLatest(e,e.isManager()||Store.prefs(this).getBoolean("pre",true));Store.save(this,work);}
+            catch(Exception ex){msg=cancel.get()?"Annulé":"Historique : "+message(ex)+(e.history.length()>0?" · cache utilisé":"");}
+            finish(work,msg);
+            if(!cancel.get())runOnUiThread(()->{if(!isDestroyed()&&!isFinishing())showVersionList(Store.find(entries,e.id),direction);});
+        });
+    }
+    private void showVersionList(Entry e,int direction){
+        if(e==null)return;PackageInfo p=installed(e);String current=version(p);
+        ArrayList<JSONObject> versions=new ArrayList<>();
+        for(int i=0;i<e.history.length();i++){
+            JSONObject r=e.history.optJSONObject(i);if(r==null)continue;String tag=r.optString("tag_name");
+            Integer cmp=p==null?null:ReleaseVersion.compare(tag,current);
+            if(direction==UPDATE&&cmp!=null&&cmp<=0)continue;
+            if(direction==DOWNGRADE&&cmp!=null&&cmp>=0)continue;
+            versions.add(r);
+        }
+        if(versions.isEmpty()){
+            toast(direction==DOWNGRADE?"Aucune ancienne version APK disponible sur GitHub":direction==UPDATE?"Aucune version plus récente disponible":"Aucun APK publié");return;
+        }
+        String[] names=new String[versions.size()];
+        for(int i=0;i<names.length;i++){JSONObject r=versions.get(i);String tag=r.optString("tag_name"),date=r.optString("published_at");Integer cmp=p==null?null:ReleaseVersion.compare(tag,current);
+            names[i]=tag+(r.optBoolean("prerelease")?"  ·  Alpha/bêta":"  ·  Stable")+(date.length()>=10?"  ·  "+date.substring(0,10):"")+(p!=null&&cmp==null?"  ·  à vérifier":"");
+        }
+        new AlertDialog.Builder(this).setTitle((direction==DOWNGRADE?"Downgrade":direction==UPDATE?"Choisir la mise à jour":"Choisir la version")+" · "+e.name)
+            .setItems(names,(d,w)->{JSONObject r=versions.get(w);JSONArray assets=r.optJSONArray("assets");if(assets!=null)selectAsset(e,Github.distinctAssets(assets),direction);})
+            .setNegativeButton("Annuler",null).show();
+    }
+    private void chooseDownload(Entry e){
+        if(busy)return;List<Entry.Asset> a=Github.distinctAssets(e.assets);
+        if(!a.isEmpty())selectAsset(e,a,INSTALL);
+        else if(!e.direct.isEmpty())download(e,new Entry.Asset(e.name+".apk",e.direct,"",-1),false,INSTALL);
+        else if(e.bundled)download(e,null,true,INSTALL);else toast("Aucun APK disponible. Publie une Release GitHub avec un fichier APK.");
+    }
+    private void selectAsset(Entry e,List<Entry.Asset> a,int direction){
+        if(a.isEmpty()){toast("Aucun APK disponible");return;}
+        if(a.size()==1){prepareSelected(e,a.get(0),direction);return;}
+        String[] labels=new String[a.size()];for(int i=0;i<a.size();i++)labels[i]=a.get(i).name+" · "+bytes(a.get(i).size);
+        new AlertDialog.Builder(this).setTitle("Choisir le fichier APK").setItems(labels,(d,w)->prepareSelected(e,a.get(w),direction)).setNegativeButton("Annuler",null).show();
+    }
+    private void prepareSelected(Entry e,Entry.Asset asset,int direction){
+        Runnable go=()->{
+            PackageInfo current=installed(e);
+            String hash=asset.hash==null?"":asset.hash.toLowerCase(Locale.ROOT).replaceFirst("^sha256:","");
+            boolean sameHash=hash.isEmpty()||hash.equals("null")||hash.equals(e.localSha);
+            boolean rightDirection=current==null||direction==INSTALL||direction==UPDATE&&e.localCode>Apks.code(current)||direction==DOWNGRADE&&e.localCode<Apks.code(current);
+            if(local(e)&&e.localOrigin.equals(asset.url)&&sameHash&&rightDirection&&e.localDowngrade==(direction==DOWNGRADE)){install(e);return;}
+            download(e,asset,false,direction);
+        };
+        if(direction==DOWNGRADE)new AlertDialog.Builder(this).setTitle("Préparer une ancienne version ?")
+            .setMessage("Android refuse généralement une version plus ancienne par-dessus une application installée. Une désinstallation manuelle peut effacer les réglages et données. Sauvegarde-les avant de poursuivre. Aucun effacement ne sera effectué par Waxy Manager.")
+            .setNegativeButton("Annuler",null).setPositiveButton("Télécharger l'ancienne version",(d,w)->go.run()).show();
+        else go.run();
+    }
+    private void download(Entry entry,Entry.Asset asset,boolean bundled,int direction){
         if(busy)return;List<Entry> work=snapshot();Entry e=Store.find(work,entry.id);begin(bundled?"Préparation de "+e.name:"Téléchargement de "+e.name);
         worker.execute(()->{
             File temp=new File(Store.dir(this),e.id+".part.apk");String result;boolean done=false;
@@ -251,11 +348,14 @@ public class MainActivity extends Activity {
                 else sha=Net.download(asset,temp,cancel,this::report);
                 if(cancel.get())throw new InterruptedIOException("Annulé");jobLabel("Vérification de l'APK…");
                 Apks.Info info=Apks.inspect(this,temp);
-                Apks.commit(this,e,info,temp,sha,bundled?"bundled":asset.url);
+                PackageInfo old=Apks.installed(this,info.pkg);
+                if(old!=null&&direction==UPDATE&&info.code<=Apks.code(old))throw new IOException("Ce fichier n'est pas une mise à jour : versionCode "+info.code);
+                if(old!=null&&direction==DOWNGRADE&&info.code>=Apks.code(old))throw new IOException("Ce fichier n'est pas plus ancien que la version installée.");
+                Apks.commit(this,e,info,temp,sha,bundled?"bundled":asset.url,direction==DOWNGRADE);
                 Store.save(this,work);result=e.name+" · APK prêt ("+info.version+")";done=true;
             }catch(Exception ex){result="Téléchargement : "+message(ex);}finally{temp.delete();}
             finish(work,result);
-            if(done)runOnUiThread(()->{if(isDestroyed()||isFinishing())return;Entry x=Store.find(entries,e.id);if(x!=null)new AlertDialog.Builder(this).setTitle("APK prêt à installer").setMessage(x.name+" · "+x.localVersion+"\nPackage : "+x.pkg).setNegativeButton("Plus tard",null).setPositiveButton("Installer",(d,w)->install(x)).show();});
+            if(done)runOnUiThread(()->{if(isDestroyed()||isFinishing())return;Entry x=Store.find(entries,e.id);if(x!=null)new AlertDialog.Builder(this).setTitle(direction==DOWNGRADE?"Ancienne version prête":"APK prêt à installer").setMessage(x.name+" · "+x.localVersion+"\nPackage : "+x.pkg).setNegativeButton("Plus tard",null).setPositiveButton(direction==DOWNGRADE?"Continuer":"Installer",(d,w)->install(x)).show();});
         });
     }
     private void pick(){
@@ -263,7 +363,7 @@ public class MainActivity extends Activity {
         try{startActivityForResult(i,PICK_APK);}catch(Exception ex){toast("Sélecteur de fichiers indisponible");}
     }
     @Override protected void onActivityResult(int request,int result,Intent data){
-        super.onActivityResult(request,result,data);if(request==PICK_APK&&result==RESULT_OK&&data!=null&&data.getData()!=null&&!busy)importApk(data.getData());
+        super.onActivityResult(request,result,data);if(request==PICK_APK&&result==RESULT_OK&&data!=null&&data.getData()!=null&&!busy)importApk(data.getData());else if(request==EXPORT_MANAGER&&result==RESULT_OK&&data!=null&&data.getData()!=null&&!busy)writeManagerExport(data.getData());
     }
     private void importApk(Uri uri){
         List<Entry> work=snapshot();begin("Import de l'APK…");
@@ -284,10 +384,37 @@ public class MainActivity extends Activity {
     private void installSettings(){try{startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:"+getPackageName())));}catch(Exception e){toast("Ouvre les paramètres d'installation Android");}}
     private void install(Entry e){
         if(busy)return;if(!local(e)){toast("Télécharge d'abord l'APK");return;}
+        if(lowerReady(e,installed(e))&&installed(e)!=null){prepareDowngradeInstall(e);return;}
         if(!getPackageManager().canRequestPackageInstalls()){
             new AlertDialog.Builder(this).setTitle("Autoriser cette source ?").setMessage("Android exige l'autorisation d'installation pour Waxy Manager. Active-la, puis reviens ici.").setNegativeButton("Annuler",null).setPositiveButton("Ouvrir les réglages",(d,w)->{pendingInstall=e.id;installSettings();}).show();return;
         }
         confirmInstall(e);
+    }
+    private void prepareDowngradeInstall(Entry e){
+        try{
+            Apks.Info info=Apks.inspect(this,Store.apk(this,e));Apks.verify(this,e,info,true);
+            if(e.isManager()){exportManager(e);return;}
+            new AlertDialog.Builder(this).setTitle("Downgrade · "+e.name)
+                .setMessage("APK "+e.localVersion+" vérifié. Android impose une désinstallation de la version actuelle avant une rétrogradation. Les données de "+e.name+" peuvent être perdues. Sauvegarde-les, puis désinstalle toi-même dans les paramètres. Reviens ici pour installer "+e.localVersion+".")
+                .setNegativeButton("Annuler",null)
+                .setPositiveButton("Ouvrir les paramètres",(d,w)->{try{startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+e.pkg)));}catch(Exception ex){toast("Ouvre manuellement les paramètres de l'application");}}).show();
+        }catch(Exception ex){toast("Downgrade refusé : "+message(ex));}
+    }
+    private void exportManager(Entry e){
+        if(!local(e))return;
+        new AlertDialog.Builder(this).setTitle("Exporter Waxy Manager "+e.localVersion)
+            .setMessage("Pour rétrograder le manager lui-même, enregistre d'abord l'APK hors de Waxy Manager (par exemple Téléchargements). Désinstaller le manager effacera son catalogue et ses paramètres. Après sauvegarde, désinstalle-le manuellement puis ouvre le fichier exporté.")
+            .setNegativeButton("Annuler",null).setPositiveButton("Enregistrer APK",(d,w)->{
+                try{startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/vnd.android.package-archive").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,"Waxy-Manager-"+e.localVersion+".apk"),EXPORT_MANAGER);}catch(Exception ex){toast(message(ex));}
+            }).show();
+    }
+    private void writeManagerExport(Uri uri){
+        Entry e=Store.manager(entries);if(e==null||!local(e))return;
+        begin("Export de Waxy Manager…");List<Entry> work=snapshot();worker.execute(()->{
+            String msg;try(InputStream in=new FileInputStream(Store.apk(this,e));OutputStream out=getContentResolver().openOutputStream(uri,"w")){
+                if(out==null)throw new IOException("Fichier inaccessible");byte[] b=new byte[65536];int n;while((n=in.read(b))!=-1){if(cancel.get())throw new InterruptedIOException("Annulé");out.write(b,0,n);}msg="APK exporté. Sauvegarde tes données avant de désinstaller manuellement le manager.";
+            }catch(Exception ex){msg="Export : "+message(ex);}finish(work,msg);
+        });
     }
     private void confirmInstall(Entry e){
         try{
@@ -304,6 +431,6 @@ public class MainActivity extends Activity {
     private void share(Entry e){
         if(!local(e))return;Uri u=ApkProvider.uri(e);Intent i=new Intent(Intent.ACTION_SEND).setType("application/vnd.android.package-archive").putExtra(Intent.EXTRA_STREAM,u).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);i.setClipData(ClipData.newRawUri("APK",u));startActivity(Intent.createChooser(i,"Partager "+e.name));
     }
-    private void deleteLocal(Entry e){new AlertDialog.Builder(this).setTitle("Supprimer l'APK téléchargé ?").setMessage("L'application installée n'est pas désinstallée.").setNegativeButton("Annuler",null).setPositiveButton("Supprimer",(d,w)->{if(local(e)&&!Store.apk(this,e).delete()){toast("Suppression impossible");return;}e.localVersion="";e.localCode=0;e.localOrigin="";e.localSha="";Store.save(this,entries);render();}).show();}
+    private void deleteLocal(Entry e){new AlertDialog.Builder(this).setTitle("Supprimer l'APK téléchargé ?").setMessage("L'application installée n'est pas désinstallée.").setNegativeButton("Annuler",null).setPositiveButton("Supprimer",(d,w)->{if(local(e)&&!Store.apk(this,e).delete()){toast("Suppression impossible");return;}e.localVersion="";e.localCode=0;e.localOrigin="";e.localSha="";e.localDowngrade=false;Store.save(this,entries);render();}).show();}
     @Override public void onBackPressed(){if(busy){new AlertDialog.Builder(this).setTitle("Opération en cours").setMessage("Annuler l'opération ?").setNegativeButton("Rester",null).setPositiveButton("Annuler",(d,w)->cancel.set(true)).show();}else if(!tab.equals("catalogue")){tab="catalogue";render();}else super.onBackPressed();}
 }

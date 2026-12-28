@@ -26,19 +26,21 @@ final class Apks {
         p.applicationInfo.sourceDir=f.getAbsolutePath();p.applicationInfo.publicSourceDir=f.getAbsolutePath();
         try{i.label=pm.getApplicationLabel(p.applicationInfo).toString();}catch(Exception ex){i.label=i.pkg;}return i;
     }
-    static void verify(Context c,Entry e,Info info)throws Exception{
+    static void verify(Context c,Entry e,Info info)throws Exception{verify(c,e,info,false);}
+    static void verify(Context c,Entry e,Info info,boolean allowOlder)throws Exception{
         if(!e.pkg.isEmpty()&&!e.pkg.equals(info.pkg))throw new IOException("Package inattendu : "+info.pkg+" (attendu : "+e.pkg+")");
         if(!e.signer.isEmpty()&&!e.signer.equals(info.cert))throw new IOException("Certificat différent du certificat mémorisé");
         PackageInfo old=installed(c,info.pkg);
         if(old!=null&&!cert(old).equals(info.cert))throw new IOException("La signature ne correspond pas à l'application installée");
-        if(old!=null&&code(old)>info.code)throw new IOException("Cette version est plus ancienne que la version installée");
+        if(old!=null&&code(old)>info.code&&!allowOlder)throw new IOException("Cette version est plus ancienne que la version installée");
     }
-    static void commit(Context c,Entry e,Info info,File temp,String sha,String origin)throws Exception{
-        verify(c,e,info);
+    static void commit(Context c,Entry e,Info info,File temp,String sha,String origin)throws Exception{commit(c,e,info,temp,sha,origin,false);}
+    static void commit(Context c,Entry e,Info info,File temp,String sha,String origin,boolean downgrade)throws Exception{
+        verify(c,e,info,downgrade);
         File dest=Store.apk(c,e);
         // Same private filesystem, POSIX rename atomically replaces the previous validated file.
         android.system.Os.rename(temp.getAbsolutePath(),dest.getAbsolutePath());
-        e.pkg=info.pkg;e.signer=info.cert;e.localVersion=info.version;e.localCode=info.code;e.localSha=sha;e.localOrigin=origin;
+        e.pkg=info.pkg;e.signer=info.cert;e.localVersion=info.version;e.localCode=info.code;e.localSha=sha;e.localOrigin=origin;e.localDowngrade=downgrade;
         if(e.name.isEmpty())e.name=info.label;
     }
 }
